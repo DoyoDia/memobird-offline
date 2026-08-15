@@ -1,0 +1,411 @@
+#!/usr/bin/env python3
+"""
+咕咕机离线打印工具（图形界面）
+
+    python3 mbgui.py
+
+不需要联网、不需要登录，直接通过经典蓝牙控制打印机。
+"""
+
+import queue
+import threading
+import tkinter as tk
+from tkinter import filedialog, messagebox, ttk
+
+from PIL import Image, ImageTk
+
+from memobird import MemobirdPrinter, PrinterError, adapter_available, imaging, scan
+from memobird.printer import NAME_HINTS
+
+PREVIEW_MAX_HEIGHT = 460
+
+
+class App(ttk.Frame):
+    def __init__(self, master):
+        super().__init__(master, padding=10)
+        self.grid(sticky="nsew")
+        master.columnconfigure(0, weight=1)
+        master.rowconfigure(0, weight=1)
+        self.columnconfigure(1, weight=1)
+        self.rowconfigure(1, weight=1)
+
+        self.printer = None
+        self.preview_image = None      # 当前要打印的 PIL 图（已二值化）
+        self.preview_photo = None      # tkinter 引用，必须留着不然会被回收
+        self.source_image = None       # 用户选的原图
+        self.events = queue.Queue()
+
+        self._build_connection_bar()
+        self._build_left_panel()
+        self._build_preview()
+        self._build_status_bar()
+
+        self.after(100, self._drain_events)
+        self._check_adapter()
+
+    # ------------------------------------------------------ 界面搭建
+    def _build_connection_bar(self):
+        bar = ttk.LabelFrame(self, text="连接", padding=8)
+        bar.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 8))
+        bar.columnconfigure(1, weight=1)
+
+        ttk.Label(bar, text="设备:").grid(row=0, column=0, padx=(0, 6))
+        self.device_box = ttk.Combobox(bar, state="readonly", width=44)
+        self.device_box.grid(row=0, column=1, sticky="ew", padx=(0, 6))
+
+        self.scan_btn = ttk.Button(bar, text="扫描", width=8, command=self.on_scan)
+        self.scan_btn.grid(row=0, column=2, padx=2)
+        self.connect_btn = ttk.Button(bar, text="连接", width=8, command=self.on_connect)
+        self.connect_btn.grid(row=0, column=3, padx=2)
+
+        self.info_label = ttk.Label(bar, text="未连接", foreground="#888")
+        self.info_label.grid(row=1, column=0, columnspan=4, sticky="w", pady=(6, 0))
+
+    def _build_left_panel(self):
+        notebook = ttk.Notebook(self)
+        notebook.grid(row=1, column=0, sticky="nsew", padx=(0, 8))
+
+        # —— 文字 ——
+        text_tab = ttk.Frame(notebook, padding=8)
+        notebook.add(text_tab, text="文字")
+        text_tab.columnconfigure(0, weight=1)
+        text_tab.rowconfigure(0, weight=1)
+
+        self.text_box = tk.Text(text_tab, width=34, height=14, wrap="char",
+                                font=("sans-serif", 11))
+        self.text_box.grid(row=0, column=0, columnspan=4, sticky="nsew")
+        self.text_box.insert("1.0", "咕咕机离线打印测试\nHello, world!")
+
+        ttk.Label(text_tab, text="字号").grid(row=1, column=0, sticky="w", pady=(8, 0))
+        self.font_size = tk.IntVar(value=24)
+        ttk.Spinbox(text_tab, from_=10, to=72, width=5,
+                    textvariable=self.font_size).grid(row=1, column=1, sticky="w", pady=(8, 0))
+
+        ttk.Label(text_tab, text="对齐").grid(row=1, column=2, sticky="e", pady=(8, 0))
+        self.align = tk.StringVar(value="left")
+        ttk.Combobox(text_tab, textvariable=self.align, width=6, state="readonly",
+                     values=["left", "center", "right"]).grid(row=1, column=3,
+                                                              sticky="w", pady=(8, 0))
+
+        ttk.Button(text_tab, text="生成预览", command=self.on_preview_text).grid(
+            row=2, column=0, columnspan=4, sticky="ew", pady=(10, 0))
+
+        # —— 图片 ——
+        image_tab = ttk.Frame(notebook, padding=8)
+        notebook.add(image_tab, text="图片")
+        image_tab.columnconfigure(0, weight=1)
+
+        ttk.Button(image_tab, text="选择图片…", command=self.on_pick_image).grid(
+            row=0, column=0, columnspan=2, sticky="ew")
+        self.image_path_label = ttk.Label(image_tab, text="（未选择）",
+                                          foreground="#888", wraplength=250)
+        self.image_path_label.grid(row=1, column=0, columnspan=2, sticky="w", pady=(6, 10))
+
+        self.dither = tk.BooleanVar(value=True)
+        ttk.Checkbutton(image_tab, text="抖动（照片建议开，线稿建议关）",
+                        variable=self.dither,
+                        command=self.on_preview_image).grid(row=2, column=0,
+                                                            columnspan=2, sticky="w")
+        self.invert = tk.BooleanVar(value=False)
+        ttk.Checkbutton(image_tab, text="反色", variable=self.invert,
+                        command=self.on_preview_image).grid(row=3, column=0,
+                                                            columnspan=2, sticky="w")
+
+        ttk.Label(image_tab, text="阈值").grid(row=4, column=0, sticky="w", pady=(8, 0))
+        self.threshold = tk.IntVar(value=128)
+        scale = ttk.Scale(image_tab, from_=1, to=254, variable=self.threshold,
+                          command=lambda _: self.on_preview_image())
+        scale.grid(row=4, column=1, sticky="ew", pady=(8, 0))
+
+        # —— 二维码 ——
+        qr_tab = ttk.Frame(notebook, padding=8)
+        notebook.add(qr_tab, text="二维码")
+        qr_tab.columnconfigure(0, weight=1)
+        ttk.Label(qr_tab, text="内容（由打印机固件生成图形）").grid(
+            row=0, column=0, sticky="w")
+        self.qr_entry = ttk.Entry(qr_tab)
+        self.qr_entry.grid(row=1, column=0, sticky="ew", pady=(4, 8))
+        self.qr_entry.insert(0, "https://example.com")
+        ttk.Button(qr_tab, text="打印二维码", command=self.on_print_qr).grid(
+            row=2, column=0, sticky="ew")
+
+        # —— 设置 ——
+        settings_tab = ttk.Frame(notebook, padding=8)
+        notebook.add(settings_tab, text="设置")
+        settings_tab.columnconfigure(1, weight=1)
+
+        ttk.Label(settings_tab, text="打印宽度").grid(row=0, column=0, sticky="w")
+        self.width_var = tk.IntVar(value=384)
+        ttk.Combobox(settings_tab, textvariable=self.width_var, width=8,
+                     state="readonly", values=[384, 576]).grid(row=0, column=1, sticky="w")
+        ttk.Label(settings_tab, text="GO Pro/Teen 用 384，G4HD/TeenHD 用 576",
+                  foreground="#888").grid(row=1, column=0, columnspan=2,
+                                          sticky="w", pady=(0, 10))
+
+        ttk.Label(settings_tab, text="打印浓度").grid(row=2, column=0, sticky="w")
+        self.density = tk.IntVar(value=5)
+        ttk.Spinbox(settings_tab, from_=1, to=30, width=6,
+                    textvariable=self.density).grid(row=2, column=1, sticky="w")
+        ttk.Button(settings_tab, text="应用浓度",
+                   command=self.on_set_density).grid(row=3, column=0, columnspan=2,
+                                                     sticky="ew", pady=(8, 10))
+        ttk.Label(settings_tab, text="GO Pro 参考值：淡 3 / 中 5 / 深 9",
+                  foreground="#888").grid(row=4, column=0, columnspan=2, sticky="w")
+
+        self.feed = tk.BooleanVar(value=True)
+        ttk.Checkbutton(settings_tab, text="打印后走纸（方便撕纸）",
+                        variable=self.feed).grid(row=5, column=0, columnspan=2,
+                                                 sticky="w", pady=(10, 0))
+
+    def _build_preview(self):
+        frame = ttk.LabelFrame(self, text="打印预览（实际点阵）", padding=8)
+        frame.grid(row=1, column=1, sticky="nsew")
+        frame.columnconfigure(0, weight=1)
+        frame.rowconfigure(0, weight=1)
+
+        self.canvas = tk.Canvas(frame, bg="#d8d8d8", width=400, height=PREVIEW_MAX_HEIGHT,
+                                highlightthickness=0)
+        self.canvas.grid(row=0, column=0, sticky="nsew")
+
+        self.print_btn = ttk.Button(frame, text="打印", command=self.on_print)
+        self.print_btn.grid(row=1, column=0, sticky="ew", pady=(8, 0))
+
+        self.progress = ttk.Progressbar(frame, mode="determinate")
+        self.progress.grid(row=2, column=0, sticky="ew", pady=(6, 0))
+
+    def _build_status_bar(self):
+        self.status = ttk.Label(self, text="就绪", relief="sunken", anchor="w", padding=4)
+        self.status.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(8, 0))
+
+    # -------------------------------------------------------- 工具方法
+    def set_status(self, text, color=None):
+        self.status.configure(text=text, foreground=color or "")
+
+    def _post(self, fn, *args):
+        """从工作线程把回调丢回主线程执行。"""
+        self.events.put((fn, args))
+
+    def _drain_events(self):
+        while True:
+            try:
+                fn, args = self.events.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                fn(*args)
+            except Exception as exc:
+                messagebox.showerror("出错", str(exc))
+        self.after(100, self._drain_events)
+
+    def _run_bg(self, fn):
+        threading.Thread(target=fn, daemon=True).start()
+
+    def _check_adapter(self):
+        if not adapter_available():
+            self.set_status("没有检测到蓝牙适配器 —— 请插入 USB 蓝牙棒并启动 bluetooth 服务", "#c00")
+
+    # ---------------------------------------------------------- 扫描
+    def on_scan(self):
+        self.scan_btn.configure(state="disabled")
+        self.set_status("正在扫描蓝牙设备（约 10 秒）…")
+
+        def work():
+            try:
+                devices = scan(10)
+            except PrinterError as exc:
+                self._post(self.set_status, f"扫描失败：{exc}", "#c00")
+                self._post(self.scan_btn.configure, {"state": "normal"})
+                return
+            self._post(self._fill_devices, devices)
+
+        self._run_bg(work)
+
+    def _fill_devices(self, devices):
+        self.scan_btn.configure(state="normal")
+        if not devices:
+            self.set_status("没扫到任何设备。确认打印机已开机、且不在省电休眠。", "#c00")
+            return
+        # 像打印机的排前面
+        devices.sort(key=lambda d: any(h in d[1].lower() for h in NAME_HINTS),
+                     reverse=True)
+        self.device_box["values"] = [f"{name}  [{addr}]" for addr, name in devices]
+        self._devices = devices
+        self.device_box.current(0)
+        self.set_status(f"扫到 {len(devices)} 个设备")
+
+    # ---------------------------------------------------------- 连接
+    def on_connect(self):
+        if self.printer and self.printer.connected:
+            self.printer.close()
+            self.printer = None
+            self.connect_btn.configure(text="连接")
+            self.info_label.configure(text="未连接", foreground="#888")
+            self.set_status("已断开")
+            return
+
+        selection = self.device_box.get()
+        if not selection:
+            messagebox.showwarning("提示", "请先扫描并选择一台打印机")
+            return
+        address = selection.rsplit("[", 1)[-1].rstrip("]")
+
+        self.connect_btn.configure(state="disabled")
+        self.set_status(f"正在连接 {address} …")
+
+        def work():
+            try:
+                printer = MemobirdPrinter(address, width=self.width_var.get())
+                printer.connect()
+                info = printer.handshake()
+            except PrinterError as exc:
+                self._post(self.set_status, f"连接失败：{exc}", "#c00")
+                self._post(self.connect_btn.configure, {"state": "normal"})
+                return
+            self._post(self._connected, printer, info)
+
+        self._run_bg(work)
+
+    def _connected(self, printer, info):
+        self.printer = printer
+        self.connect_btn.configure(state="normal", text="断开")
+        self.info_label.configure(
+            text=(f"固件 {info.version}   电量 {info.battery}%   "
+                  f"浓度 {info.print_deep}   自动关机 {info.shutdown} 分钟   "
+                  f"指示灯 {'开' if info.led_on else '关'}"),
+            foreground="#060")
+        self.density.set(info.print_deep or 5)
+        self.set_status("已连接")
+
+    def _require_printer(self):
+        if not (self.printer and self.printer.connected):
+            messagebox.showwarning("提示", "请先连接打印机")
+            return False
+        return True
+
+    # ---------------------------------------------------------- 预览
+    def on_preview_text(self):
+        text = self.text_box.get("1.0", "end").rstrip("\n")
+        if not text:
+            return
+        image = imaging.render_text(text, self.width_var.get(),
+                                    font_size=self.font_size.get(),
+                                    align=self.align.get())
+        self._set_preview(imaging.prepare(image, self.width_var.get(), dither=False))
+
+    def on_pick_image(self):
+        path = filedialog.askopenfilename(
+            title="选择图片",
+            filetypes=[("图片", "*.png *.jpg *.jpeg *.bmp *.gif *.webp"), ("全部", "*.*")])
+        if not path:
+            return
+        try:
+            self.source_image = Image.open(path)
+            self.source_image.load()
+        except Exception as exc:
+            messagebox.showerror("打不开", str(exc))
+            return
+        self.image_path_label.configure(text=path)
+        self.on_preview_image()
+
+    def on_preview_image(self):
+        if self.source_image is None:
+            return
+        self._set_preview(imaging.prepare(
+            self.source_image, self.width_var.get(),
+            dither=self.dither.get(), threshold=int(self.threshold.get()),
+            invert=self.invert.get()))
+
+    def _set_preview(self, image):
+        self.preview_image = image
+        display = image
+        if display.height > PREVIEW_MAX_HEIGHT:
+            ratio = PREVIEW_MAX_HEIGHT / display.height
+            display = display.resize(
+                (max(1, int(display.width * ratio)), PREVIEW_MAX_HEIGHT), Image.NEAREST)
+        self.preview_photo = ImageTk.PhotoImage(display)
+        self.canvas.delete("all")
+        self.canvas.configure(width=display.width, height=display.height)
+        self.canvas.create_image(0, 0, anchor="nw", image=self.preview_photo)
+        self.set_status(f"预览就绪：{image.width} × {image.height} 点")
+
+    # ---------------------------------------------------------- 打印
+    def on_print(self):
+        if not self._require_printer():
+            return
+        if self.preview_image is None:
+            messagebox.showwarning("提示", "先生成预览再打印")
+            return
+
+        self.print_btn.configure(state="disabled")
+        self.set_status("正在打印…")
+        image = self.preview_image
+        feed = self.feed.get()
+
+        def work():
+            try:
+                # 预览图已经是二值化好的，这里不要再抖动一遍
+                self.printer.print_image(
+                    image, dither=False, threshold=128, feed=feed,
+                    progress=lambda done, total: self._post(self._progress, done, total))
+            except Exception as exc:
+                self._post(self.set_status, f"打印失败：{exc}", "#c00")
+            else:
+                self._post(self.set_status, "打印完成", "#060")
+            self._post(self.print_btn.configure, {"state": "normal"})
+
+        self._run_bg(work)
+
+    def _progress(self, done, total):
+        self.progress.configure(maximum=total, value=done)
+        self.set_status(f"正在打印… {done}/{total} 包")
+
+    def on_print_qr(self):
+        if not self._require_printer():
+            return
+        content = self.qr_entry.get().strip()
+        if not content:
+            return
+
+        def work():
+            try:
+                self.printer.print_qrcode(content, feed=self.feed.get())
+            except Exception as exc:
+                self._post(self.set_status, f"打印失败：{exc}", "#c00")
+            else:
+                self._post(self.set_status, "二维码已发送", "#060")
+
+        self._run_bg(work)
+
+    def on_set_density(self):
+        if not self._require_printer():
+            return
+        value = self.density.get()
+
+        def work():
+            try:
+                self.printer.set_density(value)
+            except Exception as exc:
+                self._post(self.set_status, f"设置失败：{exc}", "#c00")
+            else:
+                self._post(self.set_status, f"浓度已设为 {value}", "#060")
+
+        self._run_bg(work)
+
+
+def main():
+    root = tk.Tk()
+    root.title("咕咕机离线打印")
+    root.minsize(820, 640)
+    app = App(root)
+
+    def on_close():
+        if app.printer:
+            app.printer.close()
+        root.destroy()
+
+    root.protocol("WM_DELETE_WINDOW", on_close)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()
