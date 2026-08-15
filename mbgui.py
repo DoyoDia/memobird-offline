@@ -34,6 +34,7 @@ class App(ttk.Frame):
         self.preview_photo = None      # tkinter 引用，必须留着不然会被回收
         self.source_image = None       # 用户选的原图
         self.events = queue.Queue()
+        self._preview_job = None       # 防抖用的 after id
 
         self._build_connection_bar()
         self._build_left_panel()
@@ -42,6 +43,8 @@ class App(ttk.Frame):
 
         self.after(100, self._drain_events)
         self._check_adapter()
+        # 一进来就把预览填上，别让用户对着空白框猜要点哪
+        self.after(50, self.refresh_preview)
 
     # ------------------------------------------------------ 界面搭建
     def _build_connection_bar(self):
@@ -64,6 +67,9 @@ class App(ttk.Frame):
     def _build_left_panel(self):
         notebook = ttk.Notebook(self)
         notebook.grid(row=1, column=0, sticky="nsew", padx=(0, 8))
+        self.notebook = notebook
+        # 切换页签时把预览换成该页签的内容，免得看到的是上一页的东西
+        notebook.bind("<<NotebookTabChanged>>", lambda _e: self.refresh_preview())
 
         # —— 文字 ——
         text_tab = ttk.Frame(notebook, padding=8)
@@ -74,21 +80,22 @@ class App(ttk.Frame):
         self.text_box = tk.Text(text_tab, width=34, height=14, wrap="char",
                                 font=("sans-serif", 11))
         self.text_box.grid(row=0, column=0, columnspan=4, sticky="nsew")
-        self.text_box.insert("1.0", "咕咕机离线打印测试\nHello, world!")
+        self.text_box.insert("1.0", "咕咕机离线打印\nHello, world!")
+        # 边打字边刷新预览（防抖，免得每敲一个键就重排一次）
+        self.text_box.bind("<KeyRelease>", lambda _e: self._schedule_preview())
 
-        ttk.Label(text_tab, text="字号").grid(row=1, column=0, sticky="w", pady=(8, 0))
+        ttk.Label(text_tab, text="字号").grid(row=1, column=0, sticky="w", pady=(10, 0))
         self.font_size = tk.IntVar(value=24)
-        ttk.Spinbox(text_tab, from_=10, to=72, width=5,
-                    textvariable=self.font_size).grid(row=1, column=1, sticky="w", pady=(8, 0))
+        ttk.Spinbox(text_tab, from_=10, to=72, width=5, textvariable=self.font_size,
+                    command=self._schedule_preview).grid(row=1, column=1, sticky="w",
+                                                         pady=(10, 0))
 
-        ttk.Label(text_tab, text="对齐").grid(row=1, column=2, sticky="e", pady=(8, 0))
+        ttk.Label(text_tab, text="对齐").grid(row=1, column=2, sticky="e", pady=(10, 0))
         self.align = tk.StringVar(value="left")
-        ttk.Combobox(text_tab, textvariable=self.align, width=6, state="readonly",
-                     values=["left", "center", "right"]).grid(row=1, column=3,
-                                                              sticky="w", pady=(8, 0))
-
-        ttk.Button(text_tab, text="生成预览", command=self.on_preview_text).grid(
-            row=2, column=0, columnspan=4, sticky="ew", pady=(10, 0))
+        align_box = ttk.Combobox(text_tab, textvariable=self.align, width=8,
+                                 state="readonly", values=["left", "center", "right"])
+        align_box.grid(row=1, column=3, sticky="w", pady=(10, 0))
+        align_box.bind("<<ComboboxSelected>>", lambda _e: self._schedule_preview())
 
         # —— 图片 ——
         image_tab = ttk.Frame(notebook, padding=8)
@@ -136,8 +143,10 @@ class App(ttk.Frame):
 
         ttk.Label(settings_tab, text="打印宽度").grid(row=0, column=0, sticky="w")
         self.width_var = tk.IntVar(value=384)
-        ttk.Combobox(settings_tab, textvariable=self.width_var, width=8,
-                     state="readonly", values=[384, 576]).grid(row=0, column=1, sticky="w")
+        width_box = ttk.Combobox(settings_tab, textvariable=self.width_var, width=8,
+                                 state="readonly", values=[384, 576])
+        width_box.grid(row=0, column=1, sticky="w")
+        width_box.bind("<<ComboboxSelected>>", lambda _e: self._schedule_preview(0))
         ttk.Label(settings_tab, text="GO Pro/Teen 用 384，G4HD/TeenHD 用 576",
                   foreground="#888").grid(row=1, column=0, columnspan=2,
                                           sticky="w", pady=(0, 10))
@@ -163,9 +172,11 @@ class App(ttk.Frame):
         frame.columnconfigure(0, weight=1)
         frame.rowconfigure(0, weight=1)
 
-        self.canvas = tk.Canvas(frame, bg="#d8d8d8", width=400, height=PREVIEW_MAX_HEIGHT,
-                                highlightthickness=0)
+        self.canvas = tk.Canvas(frame, bg="#9a9a9a", width=400,
+                                height=PREVIEW_MAX_HEIGHT, highlightthickness=0)
         self.canvas.grid(row=0, column=0, sticky="nsew")
+        # 这里先不填占位内容：print_btn / status 还没建好。
+        # 构造函数末尾的 after(50, refresh_preview) 会统一把预览填上。
 
         self.print_btn = ttk.Button(frame, text="打印", command=self.on_print)
         self.print_btn.grid(row=1, column=0, sticky="ew", pady=(8, 0))
@@ -179,7 +190,8 @@ class App(ttk.Frame):
 
     # -------------------------------------------------------- 工具方法
     def set_status(self, text, color=None):
-        self.status.configure(text=text, foreground=color or "")
+        if hasattr(self, "status"):
+            self.status.configure(text=text, foreground=color or "")
 
     def _post(self, fn, *args):
         """从工作线程把回调丢回主线程执行。"""
@@ -201,8 +213,17 @@ class App(ttk.Frame):
         threading.Thread(target=fn, daemon=True).start()
 
     def _check_adapter(self):
+        """
+        适配器缺失的提示放在连接栏而不是状态栏 —— 状态栏会被预览进度不断覆盖，
+        而这条信息需要一直看得见。
+        """
         if not adapter_available():
-            self.set_status("没有检测到蓝牙适配器 —— 请插入 USB 蓝牙棒并启动 bluetooth 服务", "#c00")
+            self.info_label.configure(
+                text="没有检测到蓝牙适配器 —— 请插入 USB 蓝牙棒，并执行 "
+                     "sudo systemctl start bluetooth",
+                foreground="#c00000")
+            self.scan_btn.configure(state="disabled")
+            self.connect_btn.configure(state="disabled")
 
     # ---------------------------------------------------------- 扫描
     def on_scan(self):
@@ -283,9 +304,49 @@ class App(ttk.Frame):
         return True
 
     # ---------------------------------------------------------- 预览
+    def _show_placeholder(self, message, status="没有可打印的内容"):
+        """预览区没内容时显示提示，而不是一片空白让人以为坏了。"""
+        self.preview_image = None
+        self.canvas.delete("all")
+        self.canvas.configure(width=400, height=PREVIEW_MAX_HEIGHT)
+        self.canvas.create_text(200, PREVIEW_MAX_HEIGHT // 2, text=message,
+                                fill="#eeeeee", justify="center", width=340)
+        # 顺手清掉上一次的"预览就绪"，免得状态栏和画面对不上
+        if status is not None:
+            self.set_status(status)
+        if hasattr(self, "print_btn"):
+            self.print_btn.configure(state="disabled")
+
+    def _schedule_preview(self, delay=250):
+        """防抖：连续输入时只在停手后刷新一次。"""
+        if self._preview_job is not None:
+            self.after_cancel(self._preview_job)
+        self._preview_job = self.after(delay, self.refresh_preview)
+
+    def refresh_preview(self):
+        """按当前页签重新生成预览。"""
+        self._preview_job = None
+        try:
+            tab = self.notebook.tab(self.notebook.select(), "text")
+        except tk.TclError:
+            return
+        if tab == "文字":
+            self.on_preview_text()
+        elif tab == "图片":
+            if self.source_image is None:
+                self._show_placeholder("还没选图片\n点左边的“选择图片…”")
+            else:
+                self.on_preview_image()
+        elif tab == "二维码":
+            self._show_placeholder("二维码由打印机固件生成，\n没有点阵预览。\n"
+                                   "直接点左边的“打印二维码”。")
+        else:
+            self._show_placeholder("在“文字”或“图片”页签里准备要打印的内容")
+
     def on_preview_text(self):
         text = self.text_box.get("1.0", "end").rstrip("\n")
-        if not text:
+        if not text.strip():
+            self._show_placeholder("输入一些文字，这里会显示实际打印效果")
             return
         image = imaging.render_text(text, self.width_var.get(),
                                     font_size=self.font_size.get(),
@@ -318,15 +379,28 @@ class App(ttk.Frame):
     def _set_preview(self, image):
         self.preview_image = image
         display = image
+        scaled = False
         if display.height > PREVIEW_MAX_HEIGHT:
             ratio = PREVIEW_MAX_HEIGHT / display.height
             display = display.resize(
                 (max(1, int(display.width * ratio)), PREVIEW_MAX_HEIGHT), Image.NEAREST)
+            scaled = True
+
+        pad = 12
         self.preview_photo = ImageTk.PhotoImage(display)
         self.canvas.delete("all")
-        self.canvas.configure(width=display.width, height=display.height)
-        self.canvas.create_image(0, 0, anchor="nw", image=self.preview_photo)
-        self.set_status(f"预览就绪：{image.width} × {image.height} 点")
+        self.canvas.configure(width=display.width + pad * 2,
+                              height=max(PREVIEW_MAX_HEIGHT, display.height + pad * 2))
+        # 画一圈纸的边缘，让人一眼看出打印区域有多宽
+        top = pad
+        self.canvas.create_rectangle(pad - 1, top - 1,
+                                     pad + display.width, top + display.height,
+                                     outline="#555555")
+        self.canvas.create_image(pad, top, anchor="nw", image=self.preview_photo)
+
+        note = "（已缩放显示）" if scaled else ""
+        self.print_btn.configure(state="normal")
+        self.set_status(f"预览就绪：{image.width} × {image.height} 点{note}")
 
     # ---------------------------------------------------------- 打印
     def on_print(self):
