@@ -10,6 +10,11 @@ on:
 permissions:
   contents: read
 
+env:
+  # 测试输出是中文，Windows 控制台默认 cp1252 会直接抛 UnicodeEncodeError
+  PYTHONUTF8: "1"
+  PYTHONIOENCODING: "utf-8"
+
 jobs:
   test:
     name: 自检 (${{ matrix.os }} / py${{ matrix.python }})
