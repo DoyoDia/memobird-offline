@@ -155,20 +155,50 @@ class App(ttk.Frame):
                   foreground="#888").grid(row=1, column=0, columnspan=2,
                                           sticky="w", pady=(0, 10))
 
-        ttk.Label(settings_tab, text="打印浓度").grid(row=2, column=0, sticky="w")
+        ttk.Separator(settings_tab, orient="horizontal").grid(
+            row=2, column=0, columnspan=2, sticky="ew", pady=(0, 8))
+        ttk.Label(settings_tab, text="以下会写入打印机", foreground="#666").grid(
+            row=3, column=0, columnspan=2, sticky="w", pady=(0, 6))
+
+        # —— 打印浓度 ——
+        ttk.Label(settings_tab, text="打印浓度").grid(row=4, column=0, sticky="w")
         self.density = tk.IntVar(value=5)
         ttk.Spinbox(settings_tab, from_=1, to=30, width=6,
-                    textvariable=self.density).grid(row=2, column=1, sticky="w")
-        ttk.Button(settings_tab, text="应用浓度",
-                   command=self.on_set_density).grid(row=3, column=0, columnspan=2,
-                                                     sticky="ew", pady=(8, 10))
+                    textvariable=self.density).grid(row=4, column=1, sticky="w")
         ttk.Label(settings_tab, text="GO Pro 参考值：淡 3 / 中 5 / 深 9",
-                  foreground="#888").grid(row=4, column=0, columnspan=2, sticky="w")
+                  foreground="#888").grid(row=5, column=0, columnspan=2, sticky="w")
+
+        # —— 自动关机 ——
+        ttk.Label(settings_tab, text="自动关机").grid(row=6, column=0, sticky="w",
+                                                  pady=(8, 0))
+        self.shutdown = tk.IntVar(value=30)
+        ttk.Combobox(settings_tab, textvariable=self.shutdown, width=8,
+                     state="readonly",
+                     values=list(MemobirdPrinter.SHUTDOWN_CHOICES)).grid(
+            row=6, column=1, sticky="w", pady=(8, 0))
+        ttk.Label(settings_tab, text="分钟，无操作后自动断电",
+                  foreground="#888").grid(row=7, column=0, columnspan=2, sticky="w")
+
+        # —— 指示灯 ——
+        self.led = tk.BooleanVar(value=True)
+        ttk.Checkbutton(settings_tab, text="指示灯", variable=self.led).grid(
+            row=8, column=0, columnspan=2, sticky="w", pady=(8, 0))
+
+        self.apply_btn = ttk.Button(settings_tab, text="写入打印机",
+                                    command=self.on_apply_settings)
+        self.apply_btn.grid(row=9, column=0, columnspan=2, sticky="ew", pady=(10, 4))
+        ttk.Label(settings_tab,
+                  text="写入后会读回校验 —— 打印机的“成功”回包并不可信",
+                  foreground="#888", wraplength=260).grid(
+            row=10, column=0, columnspan=2, sticky="w")
+
+        ttk.Separator(settings_tab, orient="horizontal").grid(
+            row=11, column=0, columnspan=2, sticky="ew", pady=(10, 8))
 
         self.feed = tk.BooleanVar(value=True)
-        ttk.Checkbutton(settings_tab, text="打印后走纸（方便撕纸）",
-                        variable=self.feed).grid(row=5, column=0, columnspan=2,
-                                                 sticky="w", pady=(10, 0))
+        ttk.Checkbutton(settings_tab, text="打印后走纸（方便撕纸，仅本机选项）",
+                        variable=self.feed).grid(row=12, column=0, columnspan=2,
+                                                 sticky="w")
 
     def _build_preview(self):
         frame = ttk.LabelFrame(self, text="打印预览（实际点阵）", padding=8)
@@ -309,7 +339,7 @@ class App(ttk.Frame):
                   f"浓度 {info.print_deep}   自动关机 {info.shutdown} 分钟   "
                   f"指示灯 {'开' if info.led_on else '关'}"),
             foreground="#060")
-        self.density.set(info.print_deep or 5)
+        self._fill_settings(info)
         self.set_status("已连接")
 
     def _require_printer(self):
@@ -465,20 +495,56 @@ class App(ttk.Frame):
 
         self._run_bg(work)
 
-    def on_set_density(self):
+    def on_apply_settings(self):
+        """把浓度 / 自动关机 / 指示灯一起写进打印机，每项都读回校验。"""
         if not self._require_printer():
             return
-        value = self.density.get()
+        density = self.density.get()
+        shutdown = self.shutdown.get()
+        led = self.led.get()
+
+        self.apply_btn.configure(state="disabled")
+        self._post(self.set_status, "正在写入设置…")
 
         def work():
-            try:
-                self.printer.set_density(value)
-            except Exception as exc:
-                self._post(self.set_status, f"设置失败：{exc}", "#c00")
+            done, failed = [], []
+            for label, fn in (
+                (f"浓度 {density}", lambda: self.printer.set_density(density)),
+                (f"自动关机 {shutdown} 分钟",
+                 lambda: self.printer.set_auto_shutdown(shutdown)),
+                (f"指示灯{'开' if led else '关'}",
+                 lambda: self.printer.set_led(led)),
+            ):
+                try:
+                    fn()
+                except Exception as exc:
+                    failed.append(f"{label}（{exc}）")
+                else:
+                    done.append(label)
+
+            if failed:
+                self._post(self.set_status,
+                           "部分失败：" + "；".join(failed), "#c00")
             else:
-                self._post(self.set_status, f"浓度已设为 {value}", "#060")
+                self._post(self.set_status, "已写入：" + "、".join(done), "#060")
+            # 不管成没成，都按设备的真实状态刷新一遍界面
+            try:
+                info = self.printer.handshake()
+            except Exception:
+                pass
+            else:
+                self._post(self._fill_settings, info)
+            self._post(self.apply_btn.configure, {"state": "normal"})
 
         self._run_bg(work)
+
+    def _fill_settings(self, info):
+        """用设备当前状态回填设置页签，免得界面显示的和实际不一致。"""
+        if info.print_deep:
+            self.density.set(info.print_deep)
+        if info.shutdown in MemobirdPrinter.SHUTDOWN_CHOICES:
+            self.shutdown.set(info.shutdown)
+        self.led.set(info.led_on)
 
 
 def selftest() -> int:

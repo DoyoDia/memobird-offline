@@ -225,6 +225,89 @@ for obey, label in ((protocol.Setting.PRINT_DEEP, "只认老接口 0x02"),
     fake.stop()
 
 
+print("\n=== 指示灯与自动关机 ===")
+
+
+class SettingsPrinter(FakePrinter):
+    """把三项设置都记在身上，握手时如实回报。"""
+
+    def __init__(self, sock, deaf_tags=()):
+        self.density = 7
+        self.led = 1
+        self.shutdown = 30
+        self.deaf_tags = set(deaf_tags)   # 这些标签只回 ACK，不真改
+        super().__init__(sock)
+
+    def _respond(self, f):
+        if f.cmd == protocol.Cmd.SET_CONFIG:
+            tag = f.payload[0] if f.payload else 0
+            value = f.payload[3] if len(f.payload) > 3 else 0
+            if tag not in self.deaf_tags:
+                if tag == protocol.Setting.PRINT_DEEP:
+                    self.density = value
+                elif tag == protocol.Setting.DEVICE_LED:
+                    self.led = value
+                elif tag == protocol.Setting.AUTO_SHUTDOWN:
+                    self.shutdown = value
+            self._send(protocol.frame(protocol.Cmd.SET_CONFIG,
+                                      protocol.tlv(0x0E, b"\x01")))
+        elif f.cmd == protocol.Cmd.HANDSHAKE:
+            tlvs = (protocol.tlv(1, bytes([10]))
+                    + protocol.tlv(2, bytes([self.density]))
+                    + protocol.tlv(3, bytes([self.led]))
+                    + protocol.tlv(4, bytes([79]))
+                    + protocol.tlv(6, b"\x00")
+                    + protocol.tlv(0x13, bytes([self.shutdown])))
+            self._send(protocol.frame(protocol.Cmd.HANDSHAKE, tlvs))
+        else:
+            super()._respond(f)
+
+
+def with_settings_printer(deaf_tags=()):
+    ours, theirs = socket.socketpair()
+    fake = SettingsPrinter(theirs, deaf_tags)
+    pr = MemobirdPrinter("fake", width=384, packet_delay=0)
+    pr._transport = transport.RfcommTransport(ours, "fake", 1)
+    pr._start_reader()
+    return pr, fake
+
+
+printer, fake = with_settings_printer()
+check("关指示灯", printer.set_led(False) is False and fake.led == 0, str(fake.led))
+check("开指示灯", printer.set_led(True) is True and fake.led == 1, str(fake.led))
+check("自动关机设为 60", printer.set_auto_shutdown(60) == 60 and fake.shutdown == 60,
+      str(fake.shutdown))
+check("自动关机设为 10", printer.set_auto_shutdown(10) == 10, str(fake.shutdown))
+
+for bad in (0, 256, -5):
+    try:
+        printer.set_auto_shutdown(bad)
+        check(f"自动关机拒绝越界值 {bad}", False, "没有报错")
+    except ValueError:
+        check(f"自动关机拒绝越界值 {bad}", True)
+printer.close()
+fake.stop()
+
+# 设备装聋作哑：回 ACK 但不改 —— 必须报错，不能假装成功
+printer, fake = with_settings_printer(deaf_tags={protocol.Setting.DEVICE_LED})
+try:
+    printer.set_led(False)
+    check("指示灯没生效时应报错", False, "静悄悄地成功了")
+except Exception as exc:
+    check("指示灯没生效时报错而非假装成功", "未生效" in str(exc), str(exc))
+printer.close()
+fake.stop()
+
+printer, fake = with_settings_printer(deaf_tags={protocol.Setting.AUTO_SHUTDOWN})
+try:
+    printer.set_auto_shutdown(60)
+    check("自动关机没生效时应报错", False, "静悄悄地成功了")
+except Exception as exc:
+    check("自动关机没生效时报错而非假装成功", "未生效" in str(exc), str(exc))
+printer.close()
+fake.stop()
+
+
 print("\n=== 断线处理 ===")
 
 printer, fake = make_pair()

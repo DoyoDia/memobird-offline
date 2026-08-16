@@ -36,7 +36,14 @@ python3 mbprint.py info  AA:BB:CC:DD:EE:FF         # firmware, battery, density
 python3 mbprint.py image AA:BB:CC:DD:EE:FF cat.jpg # print an image
 python3 mbprint.py text  AA:BB:CC:DD:EE:FF "hello" # print text
 python3 mbprint.py qr    AA:BB:CC:DD:EE:FF "https://example.com"
+
+python3 mbprint.py density  AA:BB:CC:DD:EE:FF 9    # print density
+python3 mbprint.py led      AA:BB:CC:DD:EE:FF off  # status LED
+python3 mbprint.py shutdown AA:BB:CC:DD:EE:FF 60   # auto-shutdown minutes
 ```
+
+Every device setting is written and then **read back to confirm** — the
+printer's "success" reply cannot be trusted (see PROTOCOL.md).
 
 Or use the GUI, which previews the exact dot pattern that will be printed:
 

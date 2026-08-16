@@ -8,6 +8,8 @@
     python3 mbprint.py image   AA:BB:CC:DD:EE:FF photo.jpg
     python3 mbprint.py qr      AA:BB:CC:DD:EE:FF "https://example.com"
     python3 mbprint.py density AA:BB:CC:DD:EE:FF 9
+    python3 mbprint.py led      AA:BB:CC:DD:EE:FF off
+    python3 mbprint.py shutdown AA:BB:CC:DD:EE:FF 60
 
 常用选项：
     --width 384|576   打印宽度，默认 384（GO Pro/Teen）
@@ -119,8 +121,24 @@ def cmd_qr(args):
 def cmd_density(args):
     with _connect(args) as printer:
         printer.handshake()
-        printer.set_density(args.value)
-    print(f"浓度已设为 {args.value}")
+        actual = printer.set_density(args.value)
+    print(f"浓度已设为 {actual}")
+    return 0
+
+
+def cmd_led(args):
+    with _connect(args) as printer:
+        printer.handshake()
+        actual = printer.set_led(args.state == "on")
+    print(f"指示灯已{'打开' if actual else '关闭'}")
+    return 0
+
+
+def cmd_shutdown(args):
+    with _connect(args) as printer:
+        printer.handshake()
+        actual = printer.set_auto_shutdown(args.minutes)
+    print(f"自动关机时间已设为 {actual} 分钟")
     return 0
 
 
@@ -184,6 +202,17 @@ def main():
     add_common(p)
     p.add_argument("value", type=int, help="GO Pro 参考：淡 3 / 中 5 / 深 9")
     p.set_defaults(func=cmd_density)
+
+    p = sub.add_parser("led", help="开关指示灯")
+    add_common(p)
+    p.add_argument("state", choices=["on", "off"])
+    p.set_defaults(func=cmd_led)
+
+    p = sub.add_parser("shutdown", help="设置自动关机时间")
+    add_common(p)
+    p.add_argument("minutes", type=int,
+                   help="分钟，App 给的档位是 10/30/60/120/180/240")
+    p.set_defaults(func=cmd_shutdown)
 
     args = parser.parse_args()
     try:

@@ -340,35 +340,70 @@ class MemobirdPrinter:
         raise PrinterError(
             "握手无响应。如果刚打印过，等走纸结束再试；也确认打印机没被别的设备占用。")
 
+    def _set_verified(self, tags, value, read_back, label, hint=""):
+        """
+        改一项设置并**读回校验**。
+
+        必须读回，是因为设备的 `0x0E:01`「成功」回包会骗人：实测 GO PRO 固件 1.0
+        上，新浓度接口(0x19)照样回成功，实际纹丝不动。所以这里挨个试候选标签，
+        以握手读回的值为准。
+
+        tags       候选设置标签，按优先级排
+        read_back  从 DeviceInfo 取出对应字段的函数
+        """
+        actual = None
+        for tag in tags:
+            self._write(protocol.cmd_set(tag, value))
+            self.wait_response(Cmd.SET_CONFIG, 2.0)
+            time.sleep(0.5)
+            try:
+                actual = read_back(self.handshake())
+            except PrinterError:
+                return value          # 读不回来就只能信它了
+            if actual == value:
+                return actual
+        raise PrinterError(
+            f"{label}设置未生效（想设 {value}，设备仍是 {actual}）。{hint}")
+
     def set_density(self, value: int, verify: bool = True) -> int:
         """
         设置打印浓度，返回设备实际生效的值。不同机型范围不同，
         GO Pro 是 淡 3 / 中 5 / 深 9。
 
-        协议里有新老两套浓度接口（标签 0x19 和 0x02）。**两套设备都会回
-        `0x0E:01`「成功」，但不一定真的生效** —— 实测 GO PRO 固件 1.0 上新接口
-        完全没作用，只有老接口管用。所以这里写完必须读回校验，不认那个回包，
-        对不上就换另一套再试。
+        协议里有新老两套浓度接口（标签 0x19 和 0x02），实测只有老接口管用，
+        所以老的排在前面。
         """
-        for tag in (protocol.Setting.PRINT_DEEP, protocol.Setting.PRINT_DEEP_NEW):
-            self._write(protocol.cmd_set(tag, value))
+        if not verify:
+            self._write(protocol.cmd_set(protocol.Setting.PRINT_DEEP, value))
             self.wait_response(Cmd.SET_CONFIG, 2.0)
-            if not verify:
-                return value
-            time.sleep(0.5)
-            try:
-                actual = self.handshake().print_deep
-            except PrinterError:
-                return value
-            if actual == value:
-                return actual
-        raise PrinterError(
-            f"浓度设置未生效（想设 {value}，设备仍是 {actual}）。"
+            return value
+        return self._set_verified(
+            (protocol.Setting.PRINT_DEEP, protocol.Setting.PRINT_DEEP_NEW),
+            value, lambda info: info.print_deep, "浓度",
             "可能超出该机型的允许范围，参考值见 README 的机型表。")
 
-    def set_auto_shutdown(self, minutes: int) -> None:
-        self._write(protocol.cmd_set_auto_shutdown(minutes))
-        self.wait_response(Cmd.SET_CONFIG, 2.0)
+    def set_led(self, on: bool) -> bool:
+        """开关指示灯，返回设备实际的状态。"""
+        value = 1 if on else 0
+        result = self._set_verified((protocol.Setting.DEVICE_LED,), value,
+                                    lambda info: 1 if info.led_on else 0, "指示灯")
+        return bool(result)
+
+    #: App 里给出的自动关机档位（分钟）
+    SHUTDOWN_CHOICES = (10, 30, 60, 120, 180, 240)
+
+    def set_auto_shutdown(self, minutes: int) -> int:
+        """
+        设置多久没动静就自动关机，返回设备实际生效的值。
+
+        协议字段是 1 字节，所以最大 255 分钟；App 只给了 SHUTDOWN_CHOICES 那几档，
+        其它值设备不一定认，这里同样靠读回校验来判断。
+        """
+        if not 0 < minutes <= 255:
+            raise ValueError("自动关机时间必须在 1..255 分钟之间（协议是 1 字节）")
+        return self._set_verified((protocol.Setting.AUTO_SHUTDOWN,), minutes,
+                                  lambda info: info.shutdown, "自动关机",
+                                  f"该机型可能只接受这几档：{self.SHUTDOWN_CHOICES}")
 
     def wakeup(self) -> None:
         """打印前的唤醒块。不发这个有些机型不理你。"""

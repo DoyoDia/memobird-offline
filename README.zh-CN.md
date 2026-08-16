@@ -33,7 +33,13 @@ python3 mbprint.py info  AA:BB:CC:DD:EE:FF         # 固件、电量、浓度
 python3 mbprint.py image AA:BB:CC:DD:EE:FF cat.jpg # 打印图片
 python3 mbprint.py text  AA:BB:CC:DD:EE:FF "你好"   # 打印文字
 python3 mbprint.py qr    AA:BB:CC:DD:EE:FF "https://example.com"
+
+python3 mbprint.py density  AA:BB:CC:DD:EE:FF 9    # 打印浓度
+python3 mbprint.py led      AA:BB:CC:DD:EE:FF off  # 指示灯
+python3 mbprint.py shutdown AA:BB:CC:DD:EE:FF 60   # 自动关机分钟数
 ```
+
+写设备设置时都会**读回校验**：打印机的「成功」回包并不可信（见 PROTOCOL.md）。
 
 图形界面会按实际点阵预览打印效果：
 
