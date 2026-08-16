@@ -1,0 +1,5 @@
+# 核心依赖
+pillow>=9.0
+
+# Windows / macOS 上通过虚拟串口连接打印机时需要；Linux 走 RFCOMM 可以不装
+pyserial>=3.5

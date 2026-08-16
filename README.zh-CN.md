@@ -18,8 +18,13 @@
 
 ## 快速开始
 
+Windows 用户可以直接下载打包好的图形界面：到 [Releases](../../releases) 拿
+`memobird-offline.exe`，单文件、免安装、不需要装 Python。
+
+从源码用：
+
 ```bash
-pip install pillow          # 唯一依赖
+pip install pillow          # Windows/macOS 还要 pyserial
 ```
 
 ```bash
@@ -55,12 +60,31 @@ with MemobirdPrinter("AA:BB:CC:DD:EE:FF", width=384) as printer:
 需要一个真正的蓝牙适配器。这些打印机走的是**经典蓝牙 RFCOMM/SPP，不是 BLE**——
 纯 Wi-Fi 网卡再高端也用不了。几十块的 CSR8510 或 RTL8761B USB 蓝牙棒就够。
 
+### Linux
+
+直接走 RFCOMM 连接，不需要事先配对。
+
 ```bash
-sudo apt install bluez
+sudo apt install bluez          # 提供 hcitool / sdptool
 sudo systemctl start bluetooth
+pip install pillow
 ```
 
-仅支持 Linux，因为 RFCOMM 套接字走的是 `AF_BLUETOOTH`。
+> **Anaconda 的 Python 用不了。** 它编译时没带蓝牙支持，`socket.AF_BLUETOOTH`
+> 根本不存在，报错看起来却像是"没有适配器"，很容易误判。改用系统自带的解释器即可：
+> `/usr/bin/python3 mbprint.py …`。驱动会自动识别这种情况并明确提示。
+
+### Windows / macOS
+
+这两个平台没有 `AF_BLUETOOTH`，改走系统为已配对 SPP 设备创建的虚拟串口。
+
+1. 在系统蓝牙设置里配对打印机
+2. Windows 会分配两个 COM 口，用其中**传出**的那个
+3. 把地址换成串口名即可：`mbprint.py info COM3`
+
+```bash
+pip install pillow pyserial
+```
 
 ## 支持的机型
 
@@ -82,17 +106,22 @@ sudo systemctl start bluetooth
 |---|---|
 | `memobird/protocol.py` | 帧与 TLV 的组包解包。纯逻辑，无 IO |
 | `memobird/imaging.py` | 图像 → 1bpp BMP，文字渲染 |
-| `memobird/printer.py` | RFCOMM 传输与高层打印接口 |
+| `memobird/transport.py` | RFCOMM（Linux）与串口（Windows/macOS）两种后端 |
+| `memobird/printer.py` | 连接管理与高层打印接口 |
 | `mbprint.py` | 命令行工具 |
 | `mbgui.py` | 带预览的图形界面 |
-| `test_protocol.py` | 离线自检，不需要硬件 |
+| `test_protocol.py` | 协议编解码自检 |
+| `test_transport.py` | 完整收发回路的回环测试 |
 | `PROTOCOL.md` | 完整协议规格 |
 | `tools/decode_btsnoop.py` | 安卓 HCI 抓包解析器，用于扩展协议 |
 | `tools/probe_ble.py` | BLE 探测工具，用于 Wi-Fi 机型的配网路径 |
 
 ```bash
-python3 test_protocol.py    # 60+ 项检查，无需连接打印机
+python3 test_protocol.py     # 60+ 项：帧结构、TLV、BMP 字节布局
+python3 test_transport.py    # 用 socketpair 冒充打印机跑完整收发
 ```
+
+两者都不需要硬件，CI 里会在 Linux 和 Windows 上各跑一遍。
 
 ## 逆向过程
 

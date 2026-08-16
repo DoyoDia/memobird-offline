@@ -1,19 +1,21 @@
 """
-经典蓝牙 RFCOMM 传输 + 高层打印接口
+打印机连接与高层打印接口
 
-打印机注册的是标准 SPP 服务 (UUID 00001101-0000-1000-8000-00805F9B34FB)，
-所以用 Python 自带的 socket 就能连，不需要 PyBluez。
+打印机注册的是标准 SPP 服务 (UUID 00001101-0000-1000-8000-00805F9B34FB)。
+
+* Linux：用 Python 自带的 socket 直连 RFCOMM，不需要 PyBluez，也不必先配对。
+* Windows / macOS：系统把已配对的 SPP 设备映射成虚拟串口，走 pyserial。
+  详见 transport.py。
 """
 
 import errno
 import re
-import select
 import socket
 import subprocess
 import threading
 import time
 
-from . import protocol
+from . import protocol, transport
 from .protocol import Cmd, DeviceInfo, Response
 
 SPP_UUID = "00001101-0000-1000-8000-00805f9b34fb"
@@ -31,10 +33,14 @@ class PrinterError(Exception):
 
 def scan(timeout: int = 10) -> list:
     """
-    扫描周围的经典蓝牙设备，返回 [(地址, 名字), ...]。
+    找出可以连接的目标，返回 [(地址或串口名, 说明), ...]。
 
-    走 `hcitool scan`，需要系统里有可用的蓝牙适配器。
+    Linux 上是 `hcitool scan` 扫到的蓝牙设备；其它平台没有这个能力，
+    改为列出串口 —— 打印机在系统里配对后就会出现在里面。
     """
+    if transport.default_backend() == "serial":
+        return transport.list_serial_ports()
+
     try:
         proc = subprocess.run(
             ["hcitool", "scan", "--length", str(max(1, timeout // 1.28))],
@@ -114,7 +120,10 @@ def find_spp_channel(address: str) -> int:
 
 
 def adapter_available() -> bool:
-    """系统里有没有可用的蓝牙适配器。"""
+    """能不能连打印机：Linux 看有没有蓝牙适配器，其它平台看有没有 pyserial。"""
+    if transport.default_backend() == "serial":
+        return transport.HAVE_PYSERIAL
+
     try:
         proc = subprocess.run(["hcitool", "dev"], capture_output=True,
                               text=True, timeout=5)
@@ -140,14 +149,20 @@ class MemobirdPrinter:
     """
 
     def __init__(self, address: str, channel: int = None, width: int = 384,
-                 packet_delay: float = 0.05, on_response=None):
+                 packet_delay: float = 0.05, on_response=None, backend: str = None):
+        """
+        address 可以是蓝牙地址（Linux，走 RFCOMM），也可以是串口名
+        （`COM3` / `/dev/tty.XXX`，走 pyserial —— Windows 上只能这样）。
+        backend 传 "rfcomm" / "serial" 可以强制指定，默认按 address 和平台自动判断。
+        """
         self.address = address
         self.channel = channel
         self.width = width
         self.packet_delay = packet_delay
         self.on_response = on_response
+        self.backend = backend
 
-        self._sock = None
+        self._transport = None
         self._buffer = b""
         self._responses = []
         self._lock = threading.Lock()
@@ -157,17 +172,42 @@ class MemobirdPrinter:
     # ------------------------------------------------------ 连接管理
     DEFAULT_CHANNEL = 1
 
+    def _pick_backend(self) -> str:
+        if self.backend:
+            return self.backend
+        if transport.looks_like_serial_port(self.address):
+            return "serial"
+        return transport.default_backend()
+
     def connect(self, timeout: float = 15.0, retries: int = 4) -> None:
+        """连接打印机。后端按地址形态和平台自动选择。"""
+        if self._pick_backend() == "serial":
+            self._connect_serial(timeout)
+        else:
+            self._connect_rfcomm(timeout, retries)
+
+    def _connect_serial(self, timeout: float) -> None:
+        try:
+            self._transport = transport.SerialTransport(self.address, timeout=timeout)
+        except transport.TransportError as exc:
+            raise PrinterError(
+                f"{exc}\n"
+                "Windows 上请先在「设置 → 蓝牙和其他设备」里配对打印机，"
+                "系统会分配两个 COM 口，要用其中**传出**的那个。"
+            ) from exc
+        self._start_reader()
+
+    def _connect_rfcomm(self, timeout: float = 15.0, retries: int = 4) -> None:
         """
-        连接打印机。
+        Linux 上直连 SPP。
 
         故意 **先直连默认通道 1**，只有连不上才去查 SDP。原因是 sdptool 查询
         会自己建一条 L2CAP 链路，链路还没释放时紧接着连 RFCOMM 必定撞上
         EBUSY(errno 16) —— 实测退避十几秒都躲不掉。而这一系列打印机的 SPP
         固定在通道 1，先试一把几乎总能成，SDP 只当兜底。
         """
-        if not hasattr(socket, "AF_BLUETOOTH"):
-            raise PrinterError("这个 Python 不支持 AF_BLUETOOTH（需要 Linux）")
+        if not transport.HAVE_RFCOMM:
+            raise PrinterError(transport.rfcomm_unavailable_reason())
 
         candidates = [self.channel] if self.channel else [self.DEFAULT_CHANNEL]
         tried = set()
@@ -197,7 +237,8 @@ class MemobirdPrinter:
                     # 这个超时同时管收和发。发 1024 字节块时 RFCOMM 缓冲写满会阻塞，
                     # 设太短会让 sendall 超时，所以放宽；读那边改用 select 轮询。
                     sock.settimeout(30.0)
-                    self._sock = sock
+                    self._transport = transport.RfcommTransport(
+                        sock, self.address, channel)
                     self.channel = channel
                     self._start_reader()
                     return
@@ -221,12 +262,9 @@ class MemobirdPrinter:
 
     def close(self) -> None:
         self._running = False
-        if self._sock:
-            try:
-                self._sock.close()
-            except OSError:
-                pass
-            self._sock = None
+        if self._transport is not None:
+            self._transport.close()
+            self._transport = None
 
     def __enter__(self):
         # 幂等：已经连上就不要再连一次，否则会撞上自己的链路报 EBUSY
@@ -239,25 +277,17 @@ class MemobirdPrinter:
 
     @property
     def connected(self) -> bool:
-        return self._sock is not None
+        return self._transport is not None and self._transport.is_open
 
     # -------------------------------------------------------- 收发
     def _read_loop(self):
-        while self._running and self._sock:
-            sock = self._sock
+        while self._running and self._transport is not None:
             try:
-                # 用 select 轮询而不是靠 socket 超时，免得为了读而把超时调小、
-                # 反过来把大块写操作也给超时掉
-                ready, _, _ = select.select([sock], [], [], 0.3)
-                if not ready:
-                    continue
-                data = sock.recv(4096)
-            except (socket.timeout, ValueError):
-                continue
-            except OSError:
+                data = self._transport.recv(0.3)
+            except transport.TransportError:
                 break
             if not data:
-                break
+                continue
             with self._lock:
                 self._buffer += data
                 frames, self._buffer = protocol.parse_frames(self._buffer)
@@ -270,9 +300,12 @@ class MemobirdPrinter:
                         pass
 
     def _write(self, data: bytes) -> None:
-        if not self._sock:
+        if self._transport is None:
             raise PrinterError("还没连接")
-        self._sock.sendall(data)
+        try:
+            self._transport.send(data)
+        except transport.TransportError as exc:
+            raise PrinterError(f"发送失败：{exc}") from exc
 
     def clear_responses(self) -> None:
         with self._lock:

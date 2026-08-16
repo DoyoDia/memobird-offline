@@ -21,8 +21,13 @@ control all confirmed against the physical printer.
 
 ## Quick start
 
+Windows users can skip straight to a prebuilt GUI: download `memobird-offline.exe`
+from [Releases](../../releases) — single file, no Python required.
+
+From source:
+
 ```bash
-pip install pillow          # the only dependency
+pip install pillow          # add pyserial on Windows/macOS
 ```
 
 ```bash
@@ -59,12 +64,36 @@ A real Bluetooth adapter. These printers speak **Bluetooth Classic RFCOMM/SPP**,
 not BLE — a Wi-Fi-only card will not work, however capable it is otherwise.
 Any cheap CSR8510 or RTL8761B USB dongle is enough.
 
+### Linux
+
+Connects directly over RFCOMM; no pairing needed beforehand.
+
 ```bash
-sudo apt install bluez
+sudo apt install bluez          # provides hcitool / sdptool
 sudo systemctl start bluetooth
+pip install pillow
 ```
 
-Linux only, because the RFCOMM socket goes through `AF_BLUETOOTH`.
+> **Anaconda's Python will not work.** It is built without Bluetooth support, so
+> `socket.AF_BLUETOOTH` does not exist and the failure looks like a missing
+> adapter. Use the system interpreter — `/usr/bin/python3 mbprint.py …`. The
+> driver detects this case and says so.
+
+### Windows / macOS
+
+`AF_BLUETOOTH` does not exist there, so the connection goes through the virtual
+serial port the OS creates for a paired SPP device.
+
+1. Pair the printer in the system Bluetooth settings.
+2. Windows assigns two COM ports — use the **outgoing** one.
+3. Pass that port name instead of an address: `mbprint.py info COM3`.
+
+```bash
+pip install pillow pyserial
+```
+
+Windows users can also grab the prebuilt GUI from
+[Releases](../../releases) — a single .exe, no Python needed.
 
 ## Supported devices
 
@@ -88,17 +117,22 @@ are very welcome — please open an issue.
 |---|---|
 | `memobird/protocol.py` | Frame/TLV encoding and decoding. Pure logic, no I/O |
 | `memobird/imaging.py` | Image → 1bpp BMP, text rendering |
-| `memobird/printer.py` | RFCOMM transport and high-level printing API |
+| `memobird/transport.py` | RFCOMM (Linux) and serial (Windows/macOS) backends |
+| `memobird/printer.py` | Connection handling and the high-level printing API |
 | `mbprint.py` | Command-line interface |
 | `mbgui.py` | Tkinter GUI with print preview |
-| `test_protocol.py` | Offline self-check, no hardware needed |
+| `test_protocol.py` | Offline self-check of the protocol codec |
+| `test_transport.py` | Loopback test of the full send/receive path |
 | `PROTOCOL.md` | Full protocol specification |
 | `tools/decode_btsnoop.py` | Android HCI log decoder, for extending the protocol |
 | `tools/probe_ble.py` | BLE probe, for the Wi-Fi models' provisioning path |
 
 ```bash
-python3 test_protocol.py    # 60+ checks, runs without a printer
+python3 test_protocol.py     # 60+ checks on framing, TLVs and BMP layout
+python3 test_transport.py    # drives a fake printer over a socketpair
 ```
+
+Neither needs hardware. Both run in CI on Linux and Windows.
 
 ## How it was reverse engineered
 

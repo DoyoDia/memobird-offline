@@ -15,6 +15,7 @@ from tkinter import filedialog, messagebox, ttk
 from PIL import Image, ImageTk
 
 from memobird import MemobirdPrinter, PrinterError, adapter_available, imaging, scan
+from memobird import transport
 from memobird.printer import NAME_HINTS
 
 PREVIEW_MAX_HEIGHT = 460
@@ -53,7 +54,10 @@ class App(ttk.Frame):
         bar.columnconfigure(1, weight=1)
 
         ttk.Label(bar, text="设备:").grid(row=0, column=0, padx=(0, 6))
-        self.device_box = ttk.Combobox(bar, state="readonly", width=44)
+        # 串口平台上允许手输 COM 口，扫描列不全时也能连
+        self._readonly_devices = transport.default_backend() != "serial"
+        self.device_box = ttk.Combobox(
+            bar, state="readonly" if self._readonly_devices else "normal", width=44)
         self.device_box.grid(row=0, column=1, sticky="ew", padx=(0, 6))
 
         self.scan_btn = ttk.Button(bar, text="扫描", width=8, command=self.on_scan)
@@ -217,18 +221,25 @@ class App(ttk.Frame):
         适配器缺失的提示放在连接栏而不是状态栏 —— 状态栏会被预览进度不断覆盖，
         而这条信息需要一直看得见。
         """
-        if not adapter_available():
-            self.info_label.configure(
-                text="没有检测到蓝牙适配器 —— 请插入 USB 蓝牙棒，并执行 "
-                     "sudo systemctl start bluetooth",
-                foreground="#c00000")
-            self.scan_btn.configure(state="disabled")
-            self.connect_btn.configure(state="disabled")
+        if adapter_available():
+            return
+        if transport.default_backend() == "serial":
+            message = ("缺少 pyserial —— 这个平台通过虚拟串口连接打印机，"
+                       "请先 pip install pyserial")
+        else:
+            message = ("没有检测到蓝牙适配器 —— 请插入 USB 蓝牙棒，并执行 "
+                       "sudo systemctl start bluetooth")
+        self.info_label.configure(text=message, foreground="#c00000")
+        self.scan_btn.configure(state="disabled")
+        self.connect_btn.configure(state="disabled")
 
     # ---------------------------------------------------------- 扫描
     def on_scan(self):
         self.scan_btn.configure(state="disabled")
-        self.set_status("正在扫描蓝牙设备（约 10 秒）…")
+        if transport.default_backend() == "serial":
+            self.set_status("正在列出串口…")
+        else:
+            self.set_status("正在扫描蓝牙设备（约 10 秒）…")
 
         def work():
             try:
@@ -244,7 +255,11 @@ class App(ttk.Frame):
     def _fill_devices(self, devices):
         self.scan_btn.configure(state="normal")
         if not devices:
-            self.set_status("没扫到任何设备。确认打印机已开机、且不在省电休眠。", "#c00")
+            if transport.default_backend() == "serial":
+                self.set_status("没有可用串口。请先在系统蓝牙设置里配对打印机，"
+                                "然后选『传出』的那个 COM 口。", "#c00")
+            else:
+                self.set_status("没扫到任何设备。确认打印机已开机、且不在省电休眠。", "#c00")
             return
         # 像打印机的排前面
         devices.sort(key=lambda d: any(h in d[1].lower() for h in NAME_HINTS),
@@ -466,7 +481,59 @@ class App(ttk.Frame):
         self._run_bg(work)
 
 
+def selftest() -> int:
+    """
+    自检：把界面建起来、跑一遍预览，然后退出。
+
+    专给打包后的 exe 用 —— 能跑通就说明 tkinter / Pillow / memobird
+    都被正确打进去了。--windowed 的程序没有控制台输出，所以结果只能靠退出码：
+    0 成功，1 失败。
+    """
+    try:
+        root = tk.Tk()
+        root.withdraw()                     # 自检不需要真显示出来
+        app = App(root)
+        root.update()
+
+        app.refresh_preview()
+        root.update()
+        assert app.preview_image is not None, "启动后没有生成预览"
+        assert app.preview_image.width == 384, app.preview_image.width
+
+        from PIL import Image as _Image
+        app.source_image = _Image.new("RGB", (200, 100), (90, 90, 90))
+        app.notebook.select(1)
+        root.update()
+        app.refresh_preview()
+        root.update()
+        assert app.preview_image is not None, "图片预览失败"
+
+        # 协议层也过一遍，确认 memobird 包完整打进来了
+        from memobird import imaging, protocol
+        frame = protocol.cmd_handshake()
+        assert sum(frame) & 0xFF == 0, "帧校验和不对"
+        bmp = imaging.build_bmp(imaging.prepare(app.source_image, 384))
+        assert bmp[:2] == b"BM", "BMP 生成失败"
+
+        root.destroy()
+    except Exception as exc:                # noqa: BLE001 - 自检要吞掉一切并报错
+        import traceback
+        traceback.print_exc()
+        try:
+            with open("selftest-error.txt", "w", encoding="utf-8") as fh:
+                fh.write(f"{exc}\n\n")
+                traceback.print_exc(file=fh)
+        except OSError:
+            pass
+        return 1
+    return 0
+
+
 def main():
+    import sys
+    if "--selftest" in sys.argv:
+        raise SystemExit(selftest())
+
     root = tk.Tk()
     root.title("咕咕机离线打印")
     root.minsize(820, 640)

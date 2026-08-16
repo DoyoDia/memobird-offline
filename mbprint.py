@@ -22,19 +22,39 @@ import argparse
 import sys
 
 from memobird import MemobirdPrinter, PrinterError, adapter_available, scan
+from memobird import transport
 from memobird.printer import NAME_HINTS
 
 
 def cmd_scan(args):
+    serial_mode = transport.default_backend() == "serial"
+
     if not adapter_available():
-        print("没有检测到蓝牙适配器。请插入 USB 蓝牙棒，并确认 bluetooth 服务已启动：")
-        print("  sudo systemctl start bluetooth")
+        if serial_mode:
+            print("没有 pyserial。这个平台要靠虚拟串口连打印机：")
+            print("  pip install pyserial")
+            reason = transport.rfcomm_unavailable_reason()
+            if reason:
+                print("\n" + reason)
+        else:
+            print("没有检测到蓝牙适配器。请插入 USB 蓝牙棒，并确认 bluetooth 服务已启动：")
+            print("  sudo systemctl start bluetooth")
         return 1
-    print(f"扫描中（约 {args.timeout} 秒）…\n")
-    devices = scan(args.timeout)
-    if not devices:
-        print("没扫到设备。确认打印机已开机且未进入休眠。")
-        return 1
+
+    if serial_mode:
+        print("当前平台走虚拟串口，列出可用串口：\n")
+        devices = scan(args.timeout)
+        if not devices:
+            print("没有找到串口。请先在系统蓝牙设置里配对打印机，")
+            print("配对后会出现两个 COM 口，要用其中『传出』的那个。")
+            return 1
+    else:
+        print(f"扫描中（约 {args.timeout} 秒）…\n")
+        devices = scan(args.timeout)
+        if not devices:
+            print("没扫到设备。确认打印机已开机且未进入休眠。")
+            return 1
+
     for addr, name in devices:
         mark = "  <== 疑似打印机" if any(h in name.lower() for h in NAME_HINTS) else ""
         print(f"{addr}  {name}{mark}")
@@ -44,7 +64,8 @@ def cmd_scan(args):
 def _connect(args):
     """只构造，不连接 —— 连接交给外层的 with 语句（MemobirdPrinter.__enter__）。"""
     return MemobirdPrinter(args.address, width=args.width,
-                           channel=getattr(args, "channel", None))
+                           channel=getattr(args, "channel", None),
+                           backend=getattr(args, "backend", None))
 
 
 def cmd_info(args):
@@ -116,12 +137,16 @@ def main():
     sub = parser.add_subparsers(dest="command", required=True)
 
     def add_common(p):
-        p.add_argument("address", help="打印机蓝牙地址，如 AA:BB:CC:DD:EE:FF")
+        p.add_argument("address",
+                       help="蓝牙地址（Linux，如 AA:BB:CC:DD:EE:FF）"
+                            "或串口名（Windows/macOS，如 COM3）")
         p.add_argument("--width", type=int, default=384, choices=[384, 576],
                        help="打印宽度（点），默认 384")
         p.add_argument("--no-feed", action="store_true", help="打完不走纸")
         p.add_argument("--channel", type=int, default=None,
                        help="强制指定 RFCOMM 通道，默认 1（不通才查 SDP）")
+        p.add_argument("--backend", choices=["rfcomm", "serial"], default=None,
+                       help="强制传输后端，默认按地址形态和平台自动判断")
 
     p = sub.add_parser("scan", help="扫描附近的蓝牙设备")
     p.add_argument("--timeout", type=int, default=10)

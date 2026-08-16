@@ -15,7 +15,9 @@
 但打印机就认这个，所以必须照做，不能"修正"。
 """
 
+import os
 import struct
+import sys
 
 try:
     from PIL import Image, ImageDraw, ImageFont
@@ -188,14 +190,41 @@ def _wrap(text: str, font, max_width: int) -> list:
     return lines
 
 
-_FONT_CANDIDATES = [
-    "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
-    "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
-    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-    "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
-    "/usr/share/fonts/truetype/arphic/uming.ttc",
-    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-]
+def _font_candidates() -> list:
+    """
+    按平台给出候选字体，优先中文字体。
+
+    Windows 和 macOS 必须单列：PIL 自带的默认字体是点阵的，
+    遇到中文会整片变成方块。
+    """
+    if sys.platform == "win32":
+        windir = os.environ.get("WINDIR", r"C:\Windows")
+        fonts = os.path.join(windir, "Fonts")
+        return [
+            os.path.join(fonts, "msyh.ttc"),      # 微软雅黑
+            os.path.join(fonts, "msyh.ttf"),
+            os.path.join(fonts, "simhei.ttf"),    # 黑体
+            os.path.join(fonts, "simsun.ttc"),    # 宋体
+            os.path.join(fonts, "arial.ttf"),
+        ]
+    if sys.platform == "darwin":
+        return [
+            "/System/Library/Fonts/PingFang.ttc",
+            "/System/Library/Fonts/STHeiti Medium.ttc",
+            "/Library/Fonts/Arial Unicode.ttf",
+            "/System/Library/Fonts/Helvetica.ttc",
+        ]
+    return [
+        "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+        "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/arphic/uming.ttc",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    ]
+
+
+_FONT_CANDIDATES = _font_candidates()
 
 
 def _load_font(font_path, size):

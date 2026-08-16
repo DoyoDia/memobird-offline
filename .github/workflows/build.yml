@@ -1,0 +1,119 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: 自检 (${{ matrix.os }} / py${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python: ["3.10", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: 安装依赖
+        run: python -m pip install --upgrade pip pillow pyserial
+
+      - name: 协议自检
+        run: python test_protocol.py
+
+      - name: 传输层自检
+        run: python test_transport.py
+
+  build-windows:
+    name: 打包 Windows exe
+    needs: test
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          # 3.12 而不是 3.13：PyInstaller 对它的支持更成熟，出问题的概率低
+          python-version: "3.12"
+
+      - name: 安装依赖
+        run: python -m pip install --upgrade pip pillow pyserial pyinstaller
+
+      - name: 打包
+        run: >
+          pyinstaller
+          --onefile
+          --windowed
+          --name memobird-offline
+          --collect-submodules memobird
+          --hidden-import serial.tools.list_ports
+          mbgui.py
+
+      - name: 冒烟测试
+        shell: pwsh
+        run: |
+          $exe = "dist\memobird-offline.exe"
+          if (-not (Test-Path $exe)) { throw "没有生成 exe" }
+          $size = (Get-Item $exe).Length
+          Write-Host "产物大小 $([math]::Round($size/1MB,1)) MB"
+          if ($size -lt 5MB) { throw "exe 太小，多半没打包全" }
+
+          # --windowed 的程序没有控制台输出，只能靠退出码判断。
+          # --selftest 会建界面、跑预览、过一遍协议和 BMP 生成，
+          # 这样才能真正验证 tkinter / Pillow / memobird 都打进去了。
+          $p = Start-Process $exe -ArgumentList "--selftest" -PassThru -Wait
+          if ($p.ExitCode -ne 0) {
+            if (Test-Path "selftest-error.txt") { Get-Content "selftest-error.txt" }
+            throw "自检失败，退出码 $($p.ExitCode)"
+          }
+          Write-Host "自检通过"
+
+      - name: 自检失败时保留现场
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: selftest-error
+          path: selftest-error.txt
+          if-no-files-found: ignore
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: memobird-offline-windows
+          path: dist/memobird-offline.exe
+          if-no-files-found: error
+
+  release:
+    name: 发布
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build-windows
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: memobird-offline-windows
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: memobird-offline.exe
+          generate_release_notes: true
+          body: |
+            Windows 图形界面的免安装版本，双击即可运行。
+
+            **使用前**：先在「设置 → 蓝牙和其他设备」里配对打印机。
+            Windows 会分配两个 COM 口，在程序里选**传出**的那个。
+
+            Linux 用户请直接用源码（`python3 mbgui.py`），可以走 RFCOMM 直连，
+            不需要预先配对。
