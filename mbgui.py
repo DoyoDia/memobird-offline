@@ -7,7 +7,9 @@
 不需要联网、不需要登录，直接通过经典蓝牙控制打印机。
 """
 
+import os
 import queue
+import sys
 import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
@@ -19,6 +21,150 @@ from memobird import transport
 from memobird.printer import NAME_HINTS
 
 PREVIEW_MAX_HEIGHT = 460
+
+# 配色：浅色、低饱和，只在主操作和状态提示上用彩色
+BG = "#f4f5f7"          # 窗口底色
+SURFACE = "#ffffff"     # 卡片/输入框
+BORDER = "#d6d9de"
+TEXT = "#1f2328"
+MUTED = "#6b7280"
+ACCENT = "#2563eb"      # 主操作
+ACCENT_DARK = "#1d4ed8"
+DANGER = "#b91c1c"
+SUCCESS = "#15803d"
+PREVIEW_BG = "#4b5058"  # 预览区背衬，衬托白纸
+
+# 按偏好挑 UI 字体。X11 上如果 Tk 没编进 Xft，这些名字会全部落空，
+# 那时就老老实实用 Tk 的默认字体，别硬塞一个更糟的。
+_UI_FONT_PREFERENCE = (
+    "Segoe UI", "Microsoft YaHei UI", "PingFang SC", "Helvetica Neue",
+    "Noto Sans CJK SC", "Source Han Sans SC", "WenQuanYi Micro Hei",
+    "Ubuntu", "Cantarell", "DejaVu Sans",
+)
+
+
+def resource_path(*parts) -> str:
+    """
+    定位随程序分发的资源。
+
+    PyInstaller 打包后资源被解压到 sys._MEIPASS，跑源码时就在项目目录下，
+    两种情况都要能找到。
+    """
+    base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(base, *parts)
+
+
+def apply_window_icon(root) -> None:
+    """给窗口设置图标。图标缺失不该让程序起不来，所以失败就算了。"""
+    try:
+        icon = Image.open(resource_path("assets", "icon.png"))
+    except Exception:
+        return
+    try:
+        root._icon_photo = ImageTk.PhotoImage(icon)   # 必须留引用，否则被回收
+        root.iconphoto(True, root._icon_photo)
+    except Exception:
+        pass
+
+
+def _pick_ui_font(root):
+    """挑一个真正可用的界面字体，挑不到返回 None。"""
+    import tkinter.font as tkfont
+    available = {f.lower() for f in tkfont.families(root)}
+    for name in _UI_FONT_PREFERENCE:
+        if name.lower() in available:
+            return name
+    return None
+
+
+def setup_style(root):
+    """
+    统一外观。
+
+    默认主题在 Linux 上是上世纪的凸起边框风格，clam 干净得多，而且四个平台都有。
+    Windows 上系统自带的 vista 主题更贴近原生，就不覆盖了。
+    """
+    import tkinter.font as tkfont
+
+    style = ttk.Style(root)
+    themes = style.theme_names()
+    if sys.platform == "win32" and "vista" in themes:
+        style.theme_use("vista")
+        native = True
+    elif "clam" in themes:
+        style.theme_use("clam")
+        native = False
+    else:
+        native = True
+
+    family = _pick_ui_font(root)
+    if family:
+        for name, size, weight in (("TkDefaultFont", 10, "normal"),
+                                   ("TkTextFont", 10, "normal"),
+                                   ("TkMenuFont", 10, "normal"),
+                                   ("TkHeadingFont", 10, "bold")):
+            font = tkfont.nametofont(name)
+            font.configure(family=family, size=size, weight=weight)
+
+    root.configure(background=BG)
+    if native:
+        # 原生主题下只做最小干预，免得和系统外观打架
+        style.configure("Accent.TButton", font=("TkDefaultFont", 10, "bold"))
+        style.configure("Muted.TLabel", foreground=MUTED)
+        style.configure("Status.TLabel", foreground=MUTED)
+        style.configure("Card.TLabelframe", padding=10)
+        style.configure("Card.TLabelframe.Label", foreground=MUTED)
+        return style
+
+    style.configure(".", background=BG, foreground=TEXT,
+                    fieldbackground=SURFACE, bordercolor=BORDER)
+    style.configure("TFrame", background=BG)
+    style.configure("TLabel", background=BG, foreground=TEXT)
+    style.configure("Muted.TLabel", background=BG, foreground=MUTED)
+    style.configure("Status.TLabel", background="#e9ebee", foreground=MUTED,
+                    padding=(10, 6))
+
+    # 卡片式分组：淡边框 + 内边距，标题用弱化色
+    style.configure("Card.TLabelframe", background=BG, bordercolor=BORDER,
+                    relief="solid", borderwidth=1, padding=12)
+    style.configure("Card.TLabelframe.Label", background=BG, foreground=MUTED)
+
+    style.configure("TButton", background="#e9ebee", foreground=TEXT,
+                    bordercolor=BORDER, relief="flat", padding=(12, 7))
+    style.map("TButton",
+              background=[("pressed", "#d3d7dd"), ("active", "#dfe3e8"),
+                          ("disabled", "#f0f1f3")],
+              foreground=[("disabled", "#a5aab3")])
+
+    # 主操作按钮：整个界面只有"打印"用这个样式
+    style.configure("Accent.TButton", background=ACCENT, foreground="#ffffff",
+                    bordercolor=ACCENT, relief="flat", padding=(12, 9))
+    style.map("Accent.TButton",
+              background=[("pressed", "#1e40af"), ("active", ACCENT_DARK),
+                          ("disabled", "#c7d2e8")],
+              foreground=[("disabled", "#eef2ff")])
+
+    style.configure("TNotebook", background=BG, bordercolor=BORDER, tabmargins=(2, 6, 2, 0))
+    style.configure("TNotebook.Tab", background="#e4e7ea", foreground=MUTED,
+                    padding=(16, 8), bordercolor=BORDER)
+    style.map("TNotebook.Tab",
+              background=[("selected", BG)],
+              foreground=[("selected", TEXT)],
+              expand=[("selected", (0, 0, 0, 2))])
+
+    style.configure("TEntry", fieldbackground=SURFACE, bordercolor=BORDER,
+                    insertcolor=TEXT, padding=6)
+    style.configure("TCombobox", fieldbackground=SURFACE, background=SURFACE,
+                    bordercolor=BORDER, arrowcolor=MUTED, padding=5)
+    style.map("TCombobox", fieldbackground=[("readonly", SURFACE)])
+    style.configure("TSpinbox", fieldbackground=SURFACE, bordercolor=BORDER,
+                    arrowcolor=MUTED, padding=5)
+    style.configure("TCheckbutton", background=BG, foreground=TEXT)
+    style.map("TCheckbutton", background=[("active", BG)])
+    style.configure("TSeparator", background=BORDER)
+    style.configure("TProgressbar", background=ACCENT, troughcolor="#e4e7ea",
+                    bordercolor=BORDER, lightcolor=ACCENT, darkcolor=ACCENT)
+    return style
 
 
 class App(ttk.Frame):
@@ -33,6 +179,7 @@ class App(ttk.Frame):
         self.printer = None
         self.preview_image = None      # 当前要打印的 PIL 图（已二值化）
         self.preview_photo = None      # tkinter 引用，必须留着不然会被回收
+        self._preview_size = (0, 0)
         self.source_image = None       # 用户选的原图
         self.events = queue.Queue()
         self._preview_job = None       # 防抖用的 after id
@@ -49,7 +196,7 @@ class App(ttk.Frame):
 
     # ------------------------------------------------------ 界面搭建
     def _build_connection_bar(self):
-        bar = ttk.LabelFrame(self, text="连接", padding=8)
+        bar = ttk.LabelFrame(self, text="连接", style="Card.TLabelframe")
         bar.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 8))
         bar.columnconfigure(1, weight=1)
 
@@ -65,7 +212,7 @@ class App(ttk.Frame):
         self.connect_btn = ttk.Button(bar, text="连接", width=8, command=self.on_connect)
         self.connect_btn.grid(row=0, column=3, padx=2)
 
-        self.info_label = ttk.Label(bar, text="未连接", foreground="#888")
+        self.info_label = ttk.Label(bar, text="未连接", style="Muted.TLabel")
         self.info_label.grid(row=1, column=0, columnspan=4, sticky="w", pady=(6, 0))
 
     def _build_left_panel(self):
@@ -81,8 +228,11 @@ class App(ttk.Frame):
         text_tab.columnconfigure(0, weight=1)
         text_tab.rowconfigure(0, weight=1)
 
-        self.text_box = tk.Text(text_tab, width=34, height=14, wrap="char",
-                                font=("sans-serif", 11))
+        self.text_box = tk.Text(text_tab, width=34, height=13, wrap="char",
+                                relief="solid", borderwidth=1, padx=8, pady=8,
+                                background=SURFACE, foreground=TEXT,
+                                insertbackground=TEXT,
+                                highlightthickness=0, selectbackground="#cfe0ff")
         self.text_box.grid(row=0, column=0, columnspan=4, sticky="nsew")
         self.text_box.insert("1.0", "咕咕机离线打印\nHello, world!")
         # 边打字边刷新预览（防抖，免得每敲一个键就重排一次）
@@ -109,7 +259,7 @@ class App(ttk.Frame):
         ttk.Button(image_tab, text="选择图片…", command=self.on_pick_image).grid(
             row=0, column=0, columnspan=2, sticky="ew")
         self.image_path_label = ttk.Label(image_tab, text="（未选择）",
-                                          foreground="#888", wraplength=250)
+                                          style="Muted.TLabel", wraplength=250)
         self.image_path_label.grid(row=1, column=0, columnspan=2, sticky="w", pady=(6, 10))
 
         self.dither = tk.BooleanVar(value=True)
@@ -152,12 +302,12 @@ class App(ttk.Frame):
         width_box.grid(row=0, column=1, sticky="w")
         width_box.bind("<<ComboboxSelected>>", lambda _e: self._schedule_preview(0))
         ttk.Label(settings_tab, text="GO Pro/Teen 用 384，G4HD/TeenHD 用 576",
-                  foreground="#888").grid(row=1, column=0, columnspan=2,
+                  style="Muted.TLabel").grid(row=1, column=0, columnspan=2,
                                           sticky="w", pady=(0, 10))
 
         ttk.Separator(settings_tab, orient="horizontal").grid(
             row=2, column=0, columnspan=2, sticky="ew", pady=(0, 8))
-        ttk.Label(settings_tab, text="以下会写入打印机", foreground="#666").grid(
+        ttk.Label(settings_tab, text="以下会写入打印机", style="Muted.TLabel").grid(
             row=3, column=0, columnspan=2, sticky="w", pady=(0, 6))
 
         # —— 打印浓度 ——
@@ -166,7 +316,7 @@ class App(ttk.Frame):
         ttk.Spinbox(settings_tab, from_=1, to=30, width=6,
                     textvariable=self.density).grid(row=4, column=1, sticky="w")
         ttk.Label(settings_tab, text="GO Pro 参考值：淡 3 / 中 5 / 深 9",
-                  foreground="#888").grid(row=5, column=0, columnspan=2, sticky="w")
+                  style="Muted.TLabel").grid(row=5, column=0, columnspan=2, sticky="w")
 
         # —— 自动关机 ——
         ttk.Label(settings_tab, text="自动关机").grid(row=6, column=0, sticky="w",
@@ -177,7 +327,7 @@ class App(ttk.Frame):
                      values=list(MemobirdPrinter.SHUTDOWN_CHOICES)).grid(
             row=6, column=1, sticky="w", pady=(8, 0))
         ttk.Label(settings_tab, text="分钟，无操作后自动断电",
-                  foreground="#888").grid(row=7, column=0, columnspan=2, sticky="w")
+                  style="Muted.TLabel").grid(row=7, column=0, columnspan=2, sticky="w")
 
         # —— 指示灯 ——
         self.led = tk.BooleanVar(value=True)
@@ -189,7 +339,7 @@ class App(ttk.Frame):
         self.apply_btn.grid(row=9, column=0, columnspan=2, sticky="ew", pady=(10, 4))
         ttk.Label(settings_tab,
                   text="写入后会读回校验 —— 打印机的“成功”回包并不可信",
-                  foreground="#888", wraplength=260).grid(
+                  style="Muted.TLabel", wraplength=260).grid(
             row=10, column=0, columnspan=2, sticky="w")
 
         ttk.Separator(settings_tab, orient="horizontal").grid(
@@ -201,26 +351,30 @@ class App(ttk.Frame):
                                                  sticky="w")
 
     def _build_preview(self):
-        frame = ttk.LabelFrame(self, text="打印预览（实际点阵）", padding=8)
+        frame = ttk.LabelFrame(self, text="打印预览 · 实际点阵",
+                               style="Card.TLabelframe")
         frame.grid(row=1, column=1, sticky="nsew")
         frame.columnconfigure(0, weight=1)
         frame.rowconfigure(0, weight=1)
 
-        self.canvas = tk.Canvas(frame, bg="#9a9a9a", width=400,
+        self.canvas = tk.Canvas(frame, bg=PREVIEW_BG, width=400,
                                 height=PREVIEW_MAX_HEIGHT, highlightthickness=0)
         self.canvas.grid(row=0, column=0, sticky="nsew")
+        # 画布尺寸变了要重新居中
+        self.canvas.bind("<Configure>", lambda _e: self._redraw_preview())
         # 这里先不填占位内容：print_btn / status 还没建好。
         # 构造函数末尾的 after(50, refresh_preview) 会统一把预览填上。
 
-        self.print_btn = ttk.Button(frame, text="打印", command=self.on_print)
+        self.print_btn = ttk.Button(frame, text="打印", style="Accent.TButton",
+                                    command=self.on_print)
         self.print_btn.grid(row=1, column=0, sticky="ew", pady=(8, 0))
 
         self.progress = ttk.Progressbar(frame, mode="determinate")
         self.progress.grid(row=2, column=0, sticky="ew", pady=(6, 0))
 
     def _build_status_bar(self):
-        self.status = ttk.Label(self, text="就绪", relief="sunken", anchor="w", padding=4)
-        self.status.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(8, 0))
+        self.status = ttk.Label(self, text="就绪", anchor="w", style="Status.TLabel")
+        self.status.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(10, 0))
 
     # -------------------------------------------------------- 工具方法
     def set_status(self, text, color=None):
@@ -259,7 +413,7 @@ class App(ttk.Frame):
         else:
             message = ("没有检测到蓝牙适配器 —— 请插入 USB 蓝牙棒，并执行 "
                        "sudo systemctl start bluetooth")
-        self.info_label.configure(text=message, foreground="#c00000")
+        self.info_label.configure(text=message, foreground=DANGER)
         self.scan_btn.configure(state="disabled")
         self.connect_btn.configure(state="disabled")
 
@@ -275,7 +429,7 @@ class App(ttk.Frame):
             try:
                 devices = scan(10)
             except PrinterError as exc:
-                self._post(self.set_status, f"扫描失败：{exc}", "#c00")
+                self._post(self.set_status, f"扫描失败：{exc}", DANGER)
                 self._post(self.scan_btn.configure, {"state": "normal"})
                 return
             self._post(self._fill_devices, devices)
@@ -287,9 +441,9 @@ class App(ttk.Frame):
         if not devices:
             if transport.default_backend() == "serial":
                 self.set_status("没有可用串口。请先在系统蓝牙设置里配对打印机，"
-                                "然后选『传出』的那个 COM 口。", "#c00")
+                                "然后选『传出』的那个 COM 口。", DANGER)
             else:
-                self.set_status("没扫到任何设备。确认打印机已开机、且不在省电休眠。", "#c00")
+                self.set_status("没扫到任何设备。确认打印机已开机、且不在省电休眠。", DANGER)
             return
         # 像打印机的排前面
         devices.sort(key=lambda d: any(h in d[1].lower() for h in NAME_HINTS),
@@ -324,7 +478,7 @@ class App(ttk.Frame):
                 printer.connect()
                 info = printer.handshake()
             except PrinterError as exc:
-                self._post(self.set_status, f"连接失败：{exc}", "#c00")
+                self._post(self.set_status, f"连接失败：{exc}", DANGER)
                 self._post(self.connect_btn.configure, {"state": "normal"})
                 return
             self._post(self._connected, printer, info)
@@ -338,7 +492,7 @@ class App(ttk.Frame):
             text=(f"固件 {info.version}   电量 {info.battery}%   "
                   f"浓度 {info.print_deep}   自动关机 {info.shutdown} 分钟   "
                   f"指示灯 {'开' if info.led_on else '关'}"),
-            foreground="#060")
+            foreground=SUCCESS)
         self._fill_settings(info)
         self.set_status("已连接")
 
@@ -352,6 +506,7 @@ class App(ttk.Frame):
     def _show_placeholder(self, message, status="没有可打印的内容"):
         """预览区没内容时显示提示，而不是一片空白让人以为坏了。"""
         self.preview_image = None
+        self.preview_photo = None
         self.canvas.delete("all")
         self.canvas.configure(width=400, height=PREVIEW_MAX_HEIGHT)
         self.canvas.create_text(200, PREVIEW_MAX_HEIGHT // 2, text=message,
@@ -431,21 +586,33 @@ class App(ttk.Frame):
                 (max(1, int(display.width * ratio)), PREVIEW_MAX_HEIGHT), Image.NEAREST)
             scaled = True
 
-        pad = 12
         self.preview_photo = ImageTk.PhotoImage(display)
-        self.canvas.delete("all")
-        self.canvas.configure(width=display.width + pad * 2,
-                              height=max(PREVIEW_MAX_HEIGHT, display.height + pad * 2))
-        # 画一圈纸的边缘，让人一眼看出打印区域有多宽
-        top = pad
-        self.canvas.create_rectangle(pad - 1, top - 1,
-                                     pad + display.width, top + display.height,
-                                     outline="#555555")
-        self.canvas.create_image(pad, top, anchor="nw", image=self.preview_photo)
+        self._preview_size = display.size
+        self.canvas.configure(width=max(display.width + 40, 360),
+                              height=max(PREVIEW_MAX_HEIGHT, display.height + 40))
+        self._redraw_preview()
 
         note = "（已缩放显示）" if scaled else ""
         self.print_btn.configure(state="normal")
         self.set_status(f"预览就绪：{image.width} × {image.height} 点{note}")
+
+    def _redraw_preview(self):
+        """把纸张画面居中。窗口缩放时也要重画，否则纸会一直贴在左上角。"""
+        if self.preview_photo is None:
+            return
+        width, height = self._preview_size
+        canvas_w = self.canvas.winfo_width() or width + 40
+        canvas_h = self.canvas.winfo_height() or height + 40
+        x = max(12, (canvas_w - width) // 2)
+        y = 20
+
+        self.canvas.delete("all")
+        # 纸下面垫一层浅影，让白纸从深色背衬上浮起来
+        self.canvas.create_rectangle(x + 4, y + 4, x + width + 5, y + height + 5,
+                                     fill="#3c4046", outline="")
+        self.canvas.create_image(x, y, anchor="nw", image=self.preview_photo)
+        self.canvas.create_rectangle(x - 1, y - 1, x + width, y + height,
+                                     outline="#8b9099")
 
     # ---------------------------------------------------------- 打印
     def on_print(self):
@@ -467,9 +634,9 @@ class App(ttk.Frame):
                     image, dither=False, threshold=128, feed=feed,
                     progress=lambda done, total: self._post(self._progress, done, total))
             except Exception as exc:
-                self._post(self.set_status, f"打印失败：{exc}", "#c00")
+                self._post(self.set_status, f"打印失败：{exc}", DANGER)
             else:
-                self._post(self.set_status, "打印完成", "#060")
+                self._post(self.set_status, "打印完成", SUCCESS)
             self._post(self.print_btn.configure, {"state": "normal"})
 
         self._run_bg(work)
@@ -489,9 +656,9 @@ class App(ttk.Frame):
             try:
                 self.printer.print_qrcode(content, feed=self.feed.get())
             except Exception as exc:
-                self._post(self.set_status, f"打印失败：{exc}", "#c00")
+                self._post(self.set_status, f"打印失败：{exc}", DANGER)
             else:
-                self._post(self.set_status, "二维码已发送", "#060")
+                self._post(self.set_status, "二维码已发送", SUCCESS)
 
         self._run_bg(work)
 
@@ -524,9 +691,9 @@ class App(ttk.Frame):
 
             if failed:
                 self._post(self.set_status,
-                           "部分失败：" + "；".join(failed), "#c00")
+                           "部分失败：" + "；".join(failed), DANGER)
             else:
-                self._post(self.set_status, "已写入：" + "、".join(done), "#060")
+                self._post(self.set_status, "已写入：" + "、".join(done), SUCCESS)
             # 不管成没成，都按设备的真实状态刷新一遍界面
             try:
                 info = self.printer.handshake()
@@ -558,6 +725,8 @@ def selftest() -> int:
     try:
         root = tk.Tk()
         root.withdraw()                     # 自检不需要真显示出来
+        setup_style(root)
+        apply_window_icon(root)
         app = App(root)
         root.update()
 
@@ -581,6 +750,10 @@ def selftest() -> int:
         bmp = imaging.build_bmp(imaging.prepare(app.source_image, 384))
         assert bmp[:2] == b"BM", "BMP 生成失败"
 
+        # 图标要跟着一起打包，漏了的话窗口和任务栏会是空白
+        icon_path = resource_path("assets", "icon.png")
+        assert os.path.exists(icon_path), f"图标资源没打包进来: {icon_path}"
+
         root.destroy()
     except Exception as exc:                # noqa: BLE001 - 自检要吞掉一切并报错
         import traceback
@@ -602,7 +775,9 @@ def main():
 
     root = tk.Tk()
     root.title("咕咕机离线打印")
-    root.minsize(820, 640)
+    root.minsize(880, 680)
+    setup_style(root)
+    apply_window_icon(root)
     app = App(root)
 
     def on_close():

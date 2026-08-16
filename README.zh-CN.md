@@ -1,4 +1,8 @@
-# memobird-offline
+<p align="center">
+  <img src="assets/icon.png" alt="memobird-offline" width="120">
+</p>
+
+<h1 align="center">memobird-offline</h1>
 
 **咕咕机（Memobird）口袋热敏打印机的离线蓝牙驱动。**
 

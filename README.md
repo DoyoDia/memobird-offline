@@ -1,4 +1,8 @@
-# memobird-offline
+<p align="center">
+  <img src="assets/icon.png" alt="memobird-offline" width="120">
+</p>
+
+<h1 align="center">memobird-offline</h1>
 
 Offline Bluetooth driver for **Memobird (咕咕机) pocket thermal printers**.
 
