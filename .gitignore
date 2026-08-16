@@ -28,3 +28,9 @@ venv/
 .vscode/
 .idea/
 .DS_Store
+
+# GUI 自检失败时留下的现场
+selftest-error.txt
+dist/
+build/
+*.spec
